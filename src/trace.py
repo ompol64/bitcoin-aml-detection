@@ -173,59 +173,91 @@ def visualize_chain(data, chain, predictions, output_path='notebooks/chain_visua
 
     Args:
         data: PyG Data object
-        chain: List of node indices in the chain
+        chain: List or set of node indices in the chain/subgraph
         predictions: Model predictions for all nodes
         output_path: Path to save the visualization
     """
-    # Build NetworkX graph
-    G = nx.Graph()
-
-    # Add nodes in the chain
-    for node in chain:
+    chain_set = set(int(n) for n in chain)
+    G = nx.DiGraph()
+    for node in chain_set:
         G.add_node(node)
 
-    # Add edges within the chain
     edge_index = data.edge_index.numpy()
     for src, dst in edge_index.T:
-        if src in chain and dst in chain:
-            G.add_edge(src, dst)
+        s, d = int(src), int(dst)
+        if s in chain_set and d in chain_set:
+            G.add_edge(s, d)
 
-    # Calculate layout
-    pos = nx.spring_layout(G, k=1, iterations=50, seed=42)
+    # Keep the largest weakly connected component so isolated nodes don't shrink the plot
+    if G.number_of_nodes() > 0 and G.number_of_edges() > 0:
+        largest_cc = max(nx.weakly_connected_components(G), key=len)
+        G = G.subgraph(largest_cc).copy()
 
-    # Determine node colors (predicted illicit or not)
-    if len(predictions.shape) > 1:
-        node_colors = []
-        for node in G.nodes():
-            prob_illicit = predictions[node, 1] if predictions.shape[1] > 1 else 0
-            node_colors.append(1 - prob_illicit)  # Dark = likely illicit
+    # Cap dense subgraphs at 60 nodes so edges and labels stay readable
+    if G.number_of_nodes() > 60:
+        if len(predictions.shape) > 1 and predictions.shape[1] > 1:
+            ranked = sorted(G.nodes(), key=lambda n: float(predictions[n, 1]), reverse=True)
+        else:
+            ranked = sorted(G.nodes(), key=lambda n: G.degree(n), reverse=True)
+        sub = G.subgraph(ranked[:60]).copy()
+        if sub.number_of_edges() > 0:
+            largest_cc = max(nx.weakly_connected_components(sub), key=len)
+            G = sub.subgraph(largest_cc).copy()
+        else:
+            G = sub
+
+    node_list = list(G.nodes())
+    if len(predictions.shape) > 1 and predictions.shape[1] > 1:
+        node_colors = [float(predictions[n, 1]) for n in node_list]
+        is_probs = True
     else:
-        node_colors = [1 if p == 1 else 0.5 for p in predictions[list(G.nodes())]]
+        node_colors = [1.0 if predictions[n] == 1 else 0.0 for n in node_list]
+        is_probs = False
 
-    # Create figure
-    plt.figure(figsize=(14, 10))
+    k_val = 1.6 / max(np.sqrt(max(G.number_of_nodes(), 1)), 1)
+    pos = nx.spring_layout(G, k=k_val, iterations=100, seed=42)
 
-    # Draw nodes
-    nodes = nx.draw_networkx_nodes(G, pos, node_color=node_colors,
-                                   cmap=plt.cm.Reds_r, node_size=200, alpha=0.9)
+    fig, ax = plt.subplots(figsize=(12, 8))
+    node_sizes = [320 if c >= 0.5 else 150 for c in node_colors]
 
-    # Draw edges
-    nx.draw_networkx_edges(G, pos, alpha=0.3, width=0.5)
+    nx.draw_networkx_edges(
+        G, pos, ax=ax,
+        arrows=True, arrowsize=12, arrowstyle='-|>',
+        edge_color='#555555', alpha=0.55, width=1.1,
+        min_source_margin=8, min_target_margin=10,
+        connectionstyle='arc3,rad=0.05'
+    )
 
-    # Draw labels for key nodes
-    labels = {}
-    for node in list(G.nodes())[:20]:  # Label top 20 nodes
-        labels[node] = str(node)
+    nodes = nx.draw_networkx_nodes(
+        G, pos, ax=ax, nodelist=node_list,
+        node_color=node_colors, cmap=plt.cm.Reds,
+        vmin=0.0, vmax=1.0,
+        node_size=node_sizes, edgecolors='#333333', linewidths=0.8, alpha=0.95
+    )
 
+    if is_probs:
+        label_nodes = sorted(node_list, key=lambda n: (float(predictions[n, 1]), G.degree(n)), reverse=True)[:12]
+    else:
+        label_nodes = sorted(node_list, key=lambda n: G.degree(n), reverse=True)[:12]
+    labels = {n: str(n) for n in label_nodes}
     if labels:
-        nx.draw_networkx_labels(G, pos, labels, font_size=8)
+        nx.draw_networkx_labels(
+            G, pos, labels, ax=ax, font_size=7.5, font_weight='bold',
+            bbox=dict(boxstyle='round,pad=0.15', facecolor='white', edgecolor='none', alpha=0.75)
+        )
 
-    plt.title('Money Laundering Transaction Chain\n(Dark red = High probability illicit)',
-              fontsize=14)
-    plt.axis('off')
+    cbar = fig.colorbar(nodes, ax=ax, shrink=0.8, pad=0.02)
+    cbar.set_label('Predicted Illicit Probability', fontsize=11)
+
+    ax.set_title(
+        f'Bitcoin AML Traced Transaction Subgraph ({G.number_of_nodes()} nodes, {G.number_of_edges()} directed edges)\n'
+        'Darker red / larger nodes = higher predicted illicit risk',
+        fontsize=13, pad=12
+    )
+    ax.axis('off')
     plt.tight_layout()
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
-    plt.close()
+    plt.close(fig)
 
     print(f"\nChain visualization saved to: {output_path}")
 
@@ -309,7 +341,7 @@ def run_tracing(data, predictions, model_type='gnn', hop_distance=3, top_k=50):
 
     # Visualize
     print(f"\nGenerating visualization...")
-    G, pos, node_colors = visualize_chain(data, list(flagged), predictions)
+    G, pos, node_colors = visualize_chain(data, list(subgraph_nodes), predictions)
 
     # Analyze quality
     subgraph_predictions = predictions[list(subgraph_nodes)] if len(predictions.shape) > 1 else predictions
